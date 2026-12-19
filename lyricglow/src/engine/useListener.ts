@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AudioGraph } from "./AudioGraph";
-import { CAPTURE_S, Listener, recognize, type Capture, type RecognizeOutcome } from "./Listener";
+import { CAPTURE_S, Listener, recognitionConfigured, recognize, type Capture, type RecognizeOutcome } from "./Listener";
 
 export type ListenStatus = "idle" | "starting" | "listening" | "following" | "nohear" | "error";
 
@@ -95,9 +95,17 @@ export function useListener(graph: AudioGraph, opts: Options): ListenState & { c
     const l = new Listener();
     listenerRef.current = l;
     setState({ status: "starting", nextAt: 0, message: "Starting microphone…", misses: 0 });
-    l.start(ctx)
-      .then(() => {
+    recognitionConfigured()
+      .then((configured) => {
         if (listenerRef.current !== l) return;
+        if (configured === false) {
+          optsRef.current.onFatal("Song recognition isn't set up yet on this server.", 503);
+          return;
+        }
+        return l.start(ctx);
+      })
+      .then(() => {
+        if (listenerRef.current !== l || !l.open) return;
         graph.resume();
         void runOnce();
       })

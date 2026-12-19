@@ -75,6 +75,15 @@ async function readBody(req: IncomingMessage, max: number): Promise<Buffer | nul
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  if (req.method === "GET") {
+    // set-up probe: lets the app say "not set up" before it opens the microphone
+    const configured = !!(process.env.ACR_HOST?.trim() && process.env.ACR_ACCESS_KEY?.trim() && process.env.ACR_ACCESS_SECRET?.trim());
+    res.statusCode = 200;
+    res.setHeader("content-type", "application/json");
+    res.setHeader("cache-control", "no-store");
+    res.end(JSON.stringify({ ok: true, configured }));
+    return;
+  }
   if (req.method !== "POST") {
     send(res, { ok: false, code: -5, status: 405, error: "Use POST with an audio/wav body." }, 405);
     return;

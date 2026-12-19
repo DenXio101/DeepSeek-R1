@@ -18,12 +18,32 @@ export type RecognizeOutcome = (RecognizeResult & { status: number }) | { ok: fa
 
 /**
  * Owns its own microphone stream (separate from the scoring mic, so Listen never switches
- * scoring on). Capture = ScriptProcessor → muted gain → destination; nothing is audible.
+ * scoring on). Capture = AudioWorklet tap → muted gain → destination; nothing is audible.
+ * Browsers without AudioWorklet fall back to the deprecated ScriptProcessor.
  */
+const workletReady = new WeakMap<BaseAudioContext, Promise<boolean>>();
+
+/** register the capture processor once per context; false when the browser can't */
+function loadCaptureWorklet(ctx: AudioContext): Promise<boolean> {
+  let p = workletReady.get(ctx);
+  if (!p) {
+    p =
+      ctx.audioWorklet && typeof AudioWorkletNode !== "undefined"
+        ? ctx.audioWorklet.addModule(`${import.meta.env.BASE_URL}capture-processor.js`).then(
+            () => true,
+            () => false,
+          )
+        : Promise.resolve(false);
+    workletReady.set(ctx, p);
+  }
+  return p;
+}
+
 export class Listener {
   private ctx: AudioContext | null = null;
   private stream: MediaStream | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
+  private useWorklet = false;
 
   get open(): boolean {
     return !!this.stream;
@@ -38,6 +58,7 @@ export class Listener {
     });
     this.stream = stream;
     this.source = ctx.createMediaStreamSource(stream);
+    this.useWorklet = await loadCaptureWorklet(ctx);
   }
 
   stop(): void {
@@ -60,16 +81,19 @@ export class Listener {
       const want = Math.ceil(ctx.sampleRate * seconds);
       const chunks: Float32Array[] = [];
       let got = 0;
-      const proc = ctx.createScriptProcessor(4096, 1, 1);
       const mute = ctx.createGain();
       mute.gain.value = 0;
       let done = false;
+      let tap: AudioNode | null = null;
       const finish = (err?: Error) => {
         if (done) return;
         done = true;
         try {
-          source.disconnect(proc);
-          proc.disconnect();
+          if (tap) {
+            source.disconnect(tap);
+            tap.disconnect();
+            if (tap instanceof AudioWorkletNode) tap.port.onmessage = null;
+          }
           mute.disconnect();
         } catch {
           /* ignore */
@@ -87,18 +111,41 @@ export class Listener {
         const mono = downsample(all, ctx.sampleRate, TARGET_RATE);
         resolve({ wav: encodeWav16(mono, TARGET_RATE), sampleSeconds: mono.length / TARGET_RATE, captureEnd: performance.now() });
       };
-      proc.onaudioprocess = (e) => {
+      const push = (data: Float32Array) => {
         if (done) return;
-        const data = e.inputBuffer.getChannelData(0);
-        chunks.push(new Float32Array(data));
+        chunks.push(data);
         got += data.length;
         if (got >= want) finish();
       };
-      source.connect(proc);
-      proc.connect(mute);
+      if (this.useWorklet) {
+        const node = new AudioWorkletNode(ctx, "lyricglow-capture", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: "explicit" });
+        node.port.onmessage = (e: MessageEvent<Float32Array>) => push(e.data);
+        tap = node;
+      } else {
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        proc.onaudioprocess = (e) => push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        tap = proc;
+      }
+      source.connect(tap);
+      tap.connect(mute);
       mute.connect(ctx.destination);
       window.setTimeout(() => finish(got > 0 ? undefined : new Error("The microphone produced no audio.")), seconds * 1000 + 4000);
     });
+  }
+}
+
+/**
+ * Ask the server whether recognition is set up, before the microphone opens.
+ * false = not configured; true = configured; null = couldn't tell (older server, offline).
+ */
+export async function recognitionConfigured(signal?: AbortSignal): Promise<boolean | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/recognize`, { method: "GET", signal });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as { configured?: unknown } | null;
+    return typeof data?.configured === "boolean" ? data.configured : null;
+  } catch {
+    return null;
   }
 }
 
