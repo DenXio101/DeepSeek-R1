@@ -947,3 +947,26 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 [data-theme="light"] .karaoke-stage--karafun .lyric-line--active { filter: drop-shadow(0 1px 2px rgba(255, 255, 255, 0.8)); }
 .karaoke-stage--karafun .lyric-word--active { text-shadow: none; filter: drop-shadow(0 0 8px var(--voice-glow, transparent)); }
 .karaoke-stage--karafun .lyric-line--active .lyric-word--finished { filter: none; }
+
+/* ── Up next, kept songs, honest scoring ─────────────────────────────────── */
+.upnext { display: flex; flex-direction: column; gap: 8px; text-align: left; }
+.grade-card .upnext { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.upnext-loading { text-transform: none; letter-spacing: 0; }
+.upnext-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; max-height: 34vh; overflow: auto; }
+.upnext-item {
+  width: 100%; min-height: 44px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 8px 12px; background: var(--control-bg); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: inherit; font: inherit; text-align: left; cursor: pointer; transition: border-color 0.15s ease-out, transform 0.1s ease-out;
+}
+.upnext-item:hover { border-color: var(--gold); }
+.upnext-item:active { transform: scale(0.99); }
+.upnext-text { display: flex; flex-direction: column; min-width: 0; }
+.upnext-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upnext-artist { font-size: 0.78rem; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.upnext-why { flex: none; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.12em; color: var(--text-muted); }
+.upnext-why--similar { color: var(--cyan); }
+.grade-basis { margin: 10px auto 0; max-width: 34ch; font-size: 0.82rem; line-height: 1.45; color: var(--text-muted); }
+.grade-partial--warn { border-color: var(--rose); color: var(--rose); }
+.grade-letter--unsure { opacity: 0.45; }
+.grade-actions { flex-wrap: wrap; }
+@media (prefers-reduced-motion: reduce) { .upnext-item { transition: none; } }

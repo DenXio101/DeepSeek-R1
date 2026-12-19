@@ -218,3 +218,20 @@ export function summarize(state: ScoreState, timeline: TrackTimeline): ScoreSumm
     meanCents: centsN ? centsSum / centsN : null,
   };
 }
+
+/** what the score was judged on, in plain words — shown under the grade so it never looks arbitrary */
+export function gradeBasis(summary: ScoreSummary, micHeardMusic: boolean): { tag: string | null; text: string } {
+  if (micHeardMusic) {
+    return {
+      tag: "Not reliable",
+      text: "The microphone kept hearing sound between the lines (usually the music from the speaker), so it could not tell the singer from the song. Use headphones, or turn the speaker down, for a score you can trust.",
+    };
+  }
+  if (summary.meanCents === null) {
+    return {
+      tag: "Timing only",
+      text: "Judged on timing only: how many words were started on time. These lyrics carry no melody, so pitch was not judged.",
+    };
+  }
+  return { tag: null, text: "Judged on pitch and timing for every syllable." };
+}

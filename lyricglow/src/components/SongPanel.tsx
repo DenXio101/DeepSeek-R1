@@ -7,6 +7,9 @@ import { classifyUpload, isBackingUpload, kindLabel, officialQuery, rankHits, se
 import { fitsDuration, sortHitsForBacking, type VideoMeta } from "../model/songMatch";
 import { IconMic, IconUpload } from "./Icons";
 import type { SetState } from "../hooks/useSongSet";
+import type { SavedSong } from "../model/library";
+import type { Suggestion } from "../model/suggest";
+import UpNext from "./UpNext";
 
 /** an alternative official upload the app may hop to when the chosen one can't be embedded */
 export interface YouTubeCandidate {
@@ -51,14 +54,34 @@ interface Props {
   onSetCancel: () => void;
   onSetRemove: (id: string) => void;
   onSetStart: () => void;
+  /** songs kept on this device (lyrics, timing, YouTube video id) */
+  keptSongs: SavedSong[];
+  onLoadKept: (id: string) => void;
+  onRemoveKept: (id: string) => void;
+  upNext: Suggestion[];
+  upNextLoading: boolean;
+  onPickNext: (s: Suggestion) => void;
+  /** the loaded song can be kept (anything but the demo) */
+  canKeep: boolean;
+  kept: boolean;
+  onKeep: () => void;
+  onUnkeep: () => void;
+  /** a search to run when the panel opens from a suggestion; n changes for every new request */
+  presetQuery: { text: string; n: number };
 }
 
 /**
  * "Find a song": search synced lyrics (LRCLIB), choose a backing track
  * (local file or YouTube link) and fine-tune lyric timing.
  */
-export default function SongPanel({ open, onClose, track, source, onPickSynced, onPickPlain, onFile, onYouTube, onClearSource, onNudge, backingDuration, backingMeta, focusLyrics, onListen, listening, listenUnavailable, set, pendingSetFile, onSetFile, onSetAddPlain, onSetCancel, onSetRemove, onSetStart }: Props) {
+export default function SongPanel({ open, onClose, track, source, onPickSynced, onPickPlain, onFile, onYouTube, onClearSource, onNudge, backingDuration, backingMeta, focusLyrics, onListen, listening, listenUnavailable, set, pendingSetFile, onSetFile, onSetAddPlain, onSetCancel, onSetRemove, onSetStart, keptSongs, onLoadKept, onRemoveKept, upNext, upNextLoading, onPickNext, canKeep, kept, onKeep, onUnkeep, presetQuery }: Props) {
   const [query, setQuery] = useState("");
+  // a suggestion that could not be loaded directly arrives as a ready-made search
+  const [seenPreset, setSeenPreset] = useState(0);
+  if (presetQuery.n !== seenPreset) {
+    setSeenPreset(presetQuery.n);
+    setQuery(presetQuery.text);
+  }
   const [hits, setHits] = useState<LyricsSearchHit[]>([]);
   const [status, setStatus] = useState<"idle" | "loading" | "done" | "error">("idle");
   const [error, setError] = useState<string | null>(null);
@@ -198,6 +221,45 @@ export default function SongPanel({ open, onClose, track, source, onPickSynced, 
                 : "Play the song anywhere — YouTube Music, Spotify, a speaker. LyricGlow recognises it and keeps the words in step, re-checking every half minute. Best with the music on another device or a speaker."}
             </span>
           </div>
+        </div>
+
+        {/* ── kept songs and what to sing next ── */}
+        {(keptSongs.length > 0 || canKeep) && (
+          <div className="sheet-section" data-testid="kept-section">
+            <div className="sheet-label">My songs · kept on this device</div>
+            {canKeep && (
+              <div className="studio-row">
+                <button type="button" className="dock-btn" onClick={kept ? onUnkeep : onKeep} aria-pressed={kept} data-testid="panel-keep-song">
+                  {kept ? "Kept ✓ (tap to remove)" : `Keep "${track.title}"`}
+                </button>
+                <span className="song-hint">Keeps the lyrics and your timing fix, so it is right next time. Nothing is saved unless you tap Keep.</span>
+              </div>
+            )}
+            {keptSongs.length > 0 && (
+              <div className="song-results" data-testid="kept-list">
+                {keptSongs.map((s, i) => (
+                  <div key={s.id} className="song-hit" data-testid={`kept-${i}`}>
+                    <div className="song-hit-main">
+                      <span className="song-hit-title">{s.title}</span>
+                      <span className="song-hit-meta">
+                        {s.artist}
+                        {s.videoId ? " · YouTube" : " · lyrics only"}
+                      </span>
+                    </div>
+                    <button type="button" className="transport-btn transport-btn--primary song-hit-btn" onClick={() => onLoadKept(s.id)} data-testid={`kept-sing-${i}`}>
+                      Sing
+                    </button>
+                    <button type="button" className="dock-btn song-hit-btn" onClick={() => onRemoveKept(s.id)} aria-label={`Remove ${s.title} from this device`} data-testid={`kept-remove-${i}`}>
+                      Remove
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+        <div className="sheet-section">
+          <UpNext items={upNext} loading={upNextLoading} onPick={onPickNext} where="panel" />
         </div>
 
         {/* ── 1. lyrics ── */}

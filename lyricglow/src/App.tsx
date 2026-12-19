@@ -6,7 +6,7 @@ import Karaoke, { type LyricsStyle } from "./Karaoke";
 import demoTrack from "./demoTrack";
 import type { Track } from "./lyrics";
 import { normalizeTrack } from "./model/normalize";
-import { buildTimeline } from "./model/timeline";
+import { buildTimeline, lyricTime } from "./model/timeline";
 import { usePlaybackEngine } from "./engine/usePlaybackEngine";
 import { useKaraokeSession } from "./engine/useKaraokeSession";
 import { useIsLandscape } from "./hooks/useOrientation";
@@ -26,7 +26,9 @@ import SongPanel, { type BackingSource, type YouTubeCandidate } from "./componen
 import MosaicBackdrop from "./components/MosaicBackdrop";
 import { searchLyrics, studioTextFromHit, trackFromHit, type LyricsSearchHit } from "./model/lrclib";
 import { cleanVideoTitle, pickLyricsForVideo, trackMatchesVideo, type VideoMeta } from "./model/songMatch";
-import { backingQuery, fetchVideoMeta, pickBackingVersion, searchYouTube, youtubeApiKey } from "./model/youtubeSearch";
+import { backingQuery, fetchVideoMeta, officialQuery, pickBackingVersion, rankHits, searchYouTube, youtubeApiKey } from "./model/youtubeSearch";
+import { buildUpNext, fetchSimilar, sameSong, type Suggestion } from "./model/suggest";
+import { readLibrary, removeSong, songId, upsertSong, writeLibrary, type SavedSong } from "./model/library";
 import SyncStudio from "./components/SyncStudio/SyncStudio";
 import { initStudio, studioReducer } from "./components/SyncStudio/studioReducer";
 import SpectrumCanvas from "./components/SpectrumCanvas";
@@ -143,6 +145,14 @@ export default function App() {
   useEffect(() => {
     trackRef.current = track;
   }, [track]);
+
+  // ── songs kept on this device, songs sung this session, and "Up next" ──
+  const [library, setLibrary] = useState<SavedSong[]>(() => readLibrary());
+  const libraryRef = useRef<SavedSong[]>(library);
+  const [sung, setSung] = useState<{ title: string; artist: string }[]>([]);
+  const [similar, setSimilar] = useState<{ key: string; items: { title: string; artist: string }[] }>({ key: "", items: [] });
+  const [songPreset, setSongPreset] = useState<{ text: string; n: number }>({ text: "", n: 0 });
+  const [micHeardMusic, setMicHeardMusic] = useState(false);
   const media = source.kind === "file" ? source : null;
   const isLandscape = useIsLandscape();
 
@@ -226,6 +236,39 @@ export default function App() {
   useEffect(() => {
     sessionObj.setScoring(micOn ? tracker : null, { difficulty, micLatency: micLatencyMs / 1000 });
   }, [sessionObj, micOn, tracker, difficulty, micLatencyMs]);
+
+  // honest scoring: if the mic keeps hearing a pitched sound while no line is being sung
+  // (usually the music from a speaker), the grade can't tell the singer from the song
+  const bleedRef = useRef({ gen: -1, out: 0, heard: 0, flag: false });
+  useEffect(() => {
+    if (!micOn || !playback.playing) return;
+    const id = window.setInterval(() => {
+      const b = bleedRef.current;
+      const gen = engine.frame.generation;
+      if (b.gen !== gen) {
+        b.gen = gen;
+        b.out = 0;
+        b.heard = 0;
+        if (b.flag) {
+          b.flag = false;
+          setMicHeardMusic(false);
+        }
+      }
+      const { lineStarts, lineEnds } = timeline;
+      if (lineStarts.length === 0) return;
+      const t = lyricTime(engine.frame, trackRef.current ?? {});
+      for (let i = 0; i < lineStarts.length; i++) if (t >= lineStarts[i] - 0.5 && t <= lineEnds[i] + 0.8) return;
+      b.out++;
+      if (tracker.latest.midi !== null) b.heard++;
+      // at least 6 s of listening outside the lines before judging
+      const flag = b.out >= 24 && b.heard / b.out > 0.4;
+      if (flag !== b.flag) {
+        b.flag = flag;
+        setMicHeardMusic(flag);
+      }
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [micOn, playback.playing, engine, timeline, tracker]);
 
   const toggleMic = useCallback(() => {
     if (mic.status === "on" || mic.status === "requesting") graph.disableMic();
@@ -448,7 +491,7 @@ export default function App() {
   }, []);
 
   const handleYouTube = useCallback(
-    (videoId: string, meta?: VideoMeta, alternates?: YouTubeCandidate[]) => {
+    (videoId: string, meta?: VideoMeta, alternates?: YouTubeCandidate[], opts?: { keepLyrics?: boolean }) => {
       leaveSet();
       setYtPair({ original: { videoId, meta: meta ?? null, offset: 0 }, backing: null, showing: "original", searched: false, busy: false, resume: null });
       setSource({ kind: "youtube", videoId });
@@ -460,6 +503,8 @@ export default function App() {
 
       // auto-match lyrics unless the loaded track already is this song
       const run = ++autoMatchRef.current;
+      // a kept song brings its own lyrics and timing: nothing to look up
+      if (opts?.keepLyrics) return;
       const key = youtubeApiKey();
       const resolveMeta: Promise<VideoMeta | null> = meta ? Promise.resolve(meta) : key ? fetchVideoMeta(videoId, key) : Promise.resolve(null);
       void resolveMeta.then(async (m) => {
@@ -708,6 +753,137 @@ export default function App() {
     setNotice({ kind: "info", text: `"${hit.title}" has no timing yet — add a backing track, then tap it out in Sync Studio.` });
   }, []);
 
+  // ── Up next, and songs kept on this device ──
+  const songKeyNow = track.source === "demo" ? "" : `${track.title}|${track.artist}`;
+  const songTitle = track.title;
+  const songArtist = track.artist === "Unknown artist" ? "" : track.artist;
+  useEffect(() => {
+    if (!songKeyNow) return;
+    const ctl = new AbortController();
+    const cur = { title: songTitle, artist: songArtist };
+    void fetchSimilar(cur.title, cur.artist, ctl.signal)
+      .catch(() => [])
+      .then((items) => {
+        if (ctl.signal.aborted) return;
+        setSimilar({ key: songKeyNow, items });
+        setSung((list) => (list.some((x) => sameSong(x, cur)) ? list : [...list, cur]));
+      });
+    return () => ctl.abort();
+  }, [songKeyNow, songTitle, songArtist]);
+  const upNextLoading = songKeyNow !== "" && similar.key !== songKeyNow;
+  const upNext = useMemo(
+    () =>
+      buildUpNext({
+        current: songKeyNow ? { title: songTitle, artist: songArtist } : null,
+        similar: similar.key === songKeyNow ? similar.items : [],
+        kept: library,
+        sung,
+      }),
+    [songKeyNow, songTitle, songArtist, similar, library, sung],
+  );
+
+  const currentVideoId = source.kind === "youtube" ? (ytPair?.original.videoId ?? source.videoId) : undefined;
+  const currentSongId = songKeyNow ? songId(track, currentVideoId) : "";
+  const keptNow = currentSongId !== "" && library.some((s) => s.id === currentSongId);
+  const showingBacking = ytPair?.showing === "backing";
+
+  const commitLibrary = useCallback((next: SavedSong[]): boolean => {
+    if (!writeLibrary(next)) {
+      setNotice({ kind: "error", text: "This device wouldn't save the song — its storage is full or blocked." });
+      return false;
+    }
+    libraryRef.current = next;
+    setLibrary(next);
+    return true;
+  }, []);
+
+  const keepSong = useCallback(() => {
+    const t = trackRef.current;
+    if (!t || t.source === "demo" || !currentSongId) return;
+    const pair = ytPairRef.current;
+    // while the karaoke upload is showing, the timing on screen belongs to that upload, not the kept original
+    const offset = pair && pair.showing === "backing" ? pair.original.offset : (t.offset ?? 0);
+    const song: SavedSong = { id: currentSongId, title: t.title, artist: t.artist, track: { ...t, offset }, videoId: currentVideoId, meta: pair?.original.meta ?? backingMeta, savedAt: Date.now() };
+    if (commitLibrary(upsertSong(libraryRef.current, song))) setNotice({ kind: "info", text: `Kept "${t.title}" on this device, with its timing.` });
+  }, [currentSongId, currentVideoId, backingMeta, commitLibrary]);
+
+  const unkeepSong = useCallback(
+    (id: string) => {
+      if (commitLibrary(removeSong(libraryRef.current, id))) setNotice({ kind: "info", text: "Removed from this device." });
+    },
+    [commitLibrary],
+  );
+
+  // a kept song remembers later timing fixes too (written straight to the device, no re-render needed)
+  const trackOffset = track.offset ?? 0;
+  useEffect(() => {
+    if (!keptNow || showingBacking) return;
+    const list = libraryRef.current;
+    const saved = list.find((s) => s.id === currentSongId);
+    if (!saved || !sameSong(saved, { title: songTitle, artist: songArtist }) || (saved.track.offset ?? 0) === trackOffset) return;
+    const next = list.map((s) => (s.id === currentSongId ? { ...s, track: { ...s.track, offset: trackOffset } } : s));
+    if (writeLibrary(next)) libraryRef.current = next;
+  }, [keptNow, showingBacking, currentSongId, trackOffset, songTitle, songArtist]);
+
+  const loadSaved = useCallback(
+    (id: string) => {
+      const song = libraryRef.current.find((s) => s.id === id);
+      if (!song) return;
+      setSongOpen(false);
+      setTrack(song.track);
+      engine.pause();
+      engine.seek(0);
+      if (song.videoId) handleYouTube(song.videoId, song.meta ?? undefined, undefined, { keepLyrics: true });
+      else {
+        leaveSet();
+        setNotice({ kind: "info", text: `Loaded "${song.title}" from this device. Now add a backing track.` });
+      }
+    },
+    [engine, handleYouTube, leaveSet],
+  );
+
+  const suggestRunRef = useRef(0);
+  const sessionGeneration = session.generation;
+  const pickSuggestion = useCallback(
+    (s: Suggestion) => {
+      setGradeDismissed(sessionGeneration);
+      const kept = libraryRef.current.find((x) => sameSong(x, s));
+      if (kept) {
+        loadSaved(kept.id);
+        return;
+      }
+      const openSearch = () => {
+        setSongPreset((p) => ({ text: `${s.title} ${s.artist}`.trim(), n: p.n + 1 }));
+        setSongOpen(true);
+      };
+      const key = youtubeApiKey();
+      if (!key) {
+        openSearch();
+        return;
+      }
+      setSongOpen(false);
+      setNotice({ kind: "info", text: `Finding "${s.title}"…` });
+      const run = ++suggestRunRef.current;
+      const meta = (h: { title: string; channel: string; duration: number }): VideoMeta => ({ title: h.title, channel: h.channel, duration: h.duration });
+      searchYouTube(officialQuery(s.title, s.artist), key, undefined, 12, s.artist)
+        .then((found) => {
+          if (run !== suggestRunRef.current) return;
+          const ranked = rankHits(found, { title: s.title, artist: s.artist });
+          const official = ranked.filter((h) => h.kind !== "unofficial");
+          const pick = official[0] ?? ranked[0];
+          if (!pick) {
+            openSearch();
+            return;
+          }
+          handleYouTube(pick.videoId, meta(pick), official.filter((h) => h.videoId !== pick.videoId).map((h) => ({ videoId: h.videoId, meta: meta(h) })));
+        })
+        .catch(() => {
+          if (run === suggestRunRef.current) openSearch();
+        });
+    },
+    [sessionGeneration, loadSaved, handleYouTube],
+  );
+
   const sourceKey = source.kind === "file" ? source.url : source.kind === "youtube" ? source.videoId : "";
   const startTapSync = useCallback(() => {
     setMoreOpen(false);
@@ -942,6 +1118,13 @@ export default function App() {
           nextTitle={songSet.state.active && songSet.nextEntry ? songSet.nextEntry.title : undefined}
           onNext={songSet.state.active && songSet.nextEntry ? nextSong : undefined}
           onEndSet={songSet.state.active ? endSet : undefined}
+          micHeardMusic={micOn && micHeardMusic}
+          upNext={upNext}
+          upNextLoading={upNextLoading}
+          onPickNext={pickSuggestion}
+          kept={keptNow}
+          onKeep={currentSongId ? keepSong : undefined}
+          onUnkeep={currentSongId ? () => unkeepSong(currentSongId) : undefined}
         />
       )}
 
@@ -970,6 +1153,17 @@ export default function App() {
         onListen={startListen}
         listening={listening}
         listenUnavailable={listenSetup === "missing"}
+        keptSongs={library}
+        onLoadKept={loadSaved}
+        onRemoveKept={unkeepSong}
+        upNext={upNext.slice(0, 3)}
+        upNextLoading={upNextLoading}
+        onPickNext={pickSuggestion}
+        canKeep={currentSongId !== ""}
+        kept={keptNow}
+        onKeep={keepSong}
+        onUnkeep={() => unkeepSong(currentSongId)}
+        presetQuery={songPreset}
       />
 
       <MoreSheet

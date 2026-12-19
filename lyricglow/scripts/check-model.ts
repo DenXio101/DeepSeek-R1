@@ -23,6 +23,10 @@ import { createHmac } from "node:crypto";
 import { PlaybackEngine } from "../src/engine/PlaybackEngine";
 import { EMPTY_SET, addEntry, entryFrom, nextIndex, removeEntry, type SetState } from "../src/hooks/useSongSet";
 import type { Transport } from "../src/engine/Transport";
+import { cleanSongTitle, mergeSuggestions } from "../api/suggest";
+import { buildUpNext, sameSong, CLASSICS } from "../src/model/suggest";
+import { parseLibrary, removeSong, songId, upsertSong, LIBRARY_MAX, type SavedSong } from "../src/model/library";
+import { gradeBasis } from "../src/engine/scoring";
 
 let failures = 0;
 const ok = (cond: boolean, msg: string) => {
@@ -441,6 +445,62 @@ console.log("\nmedia clock slew (PlaybackEngine with a coarse transport)");
   eng.dispose();
   g.requestAnimationFrame = prevRaf;
   g.cancelAnimationFrame = prevCaf;
+}
+
+
+console.log("up next (suggestions)");
+{
+  ok(cleanSongTitle("Dancing Queen (Remastered 2011)") === "Dancing Queen", "remaster suffix in brackets is dropped");
+  ok(cleanSongTitle("Hey Jude - Remastered 2015") === "Hey Jude", "remaster suffix after a dash is dropped");
+  ok(cleanSongTitle("Mamma Mia") === "Mamma Mia", "plain titles are untouched");
+  const cur = { title: "Mamma Mia", artist: "ABBA" };
+  const same = [{ title: "Mamma Mia", artist: "ABBA" }, { title: "Dancing Queen", artist: "ABBA" }, { title: "Waterloo", artist: "ABBA" }, { title: "Fernando", artist: "ABBA" }];
+  const related = [
+    [{ title: "Stayin' Alive", artist: "Bee Gees" }, { title: "How Deep Is Your Love", artist: "Bee Gees" }],
+    [{ title: "Rivers of Babylon", artist: "Boney M." }],
+  ];
+  const merged = mergeSuggestions(cur, same, related);
+  ok(!merged.some((m) => m.title === "Mamma Mia"), "the song being sung is never suggested");
+  ok(merged.filter((m) => m.artist === "ABBA").length === 2, "at most two songs by the same artist");
+  ok(merged[2]?.artist === "Bee Gees" && merged[3]?.artist === "Boney M.", "related artists alternate");
+  ok(mergeSuggestions(cur, [...same, ...same], related).length === merged.length, "duplicates are dropped");
+  ok(mergeSuggestions(cur, same, related, 3).length === 3, "the list is capped");
+
+  ok(sameSong({ title: "Mamma Mia!", artist: "ABBA" }, { title: "mamma mia", artist: "Abba" }), "same song ignores case and punctuation");
+  const up = buildUpNext({ current: cur, similar: merged, kept: [{ title: "My Way", artist: "Frank Sinatra" }], sung: [{ title: "Dancing Queen", artist: "ABBA" }] });
+  ok(up.length === 6, "up next always offers six songs");
+  ok(!up.some((u) => sameSong(u, cur)) && !up.some((u) => u.title === "Dancing Queen"), "current and already-sung songs are left out");
+  ok(up.filter((u) => u.why === "similar").length <= 4 && up.some((u) => u.why === "kept"), "similar first (max four), then kept songs");
+  const offline = buildUpNext({ current: null, similar: [], kept: [], sung: [] });
+  ok(offline.length === 6 && offline.every((u) => u.why === "classic") && CLASSICS.length >= 12, "with nothing known the list is filled from standards");
+}
+
+console.log("kept songs (library)");
+{
+  const mk = (id: string, title: string): SavedSong => ({ id, title, artist: "A", track: { title, artist: "A", bpm: 100, lines: [], offset: 0.4 }, savedAt: 1 });
+  ok(songId({ title: "Mamma Mia!", artist: "ABBA" }, "abc123") === "yt:abc123", "a YouTube song is identified by its video");
+  ok(songId({ title: "Mamma Mia!", artist: "ABBA" }) === "ly:mamma mia|abba", "a lyrics-only song by title and artist");
+  let list = upsertSong([], mk("yt:1", "One"));
+  list = upsertSong(list, mk("yt:2", "Two"));
+  ok(list.length === 2 && list[0].id === "yt:2", "newest kept song comes first");
+  list = upsertSong(list, { ...mk("yt:1", "One"), track: { title: "One", artist: "A", bpm: 100, lines: [], offset: -0.5 } });
+  ok(list.length === 2 && list[0].id === "yt:1" && list[0].track.offset === -0.5, "keeping again replaces the entry with the new timing");
+  ok(removeSong(list, "yt:1").length === 1 && removeSong(list, "nope").length === 2, "remove deletes only that song");
+  ok(parseLibrary(JSON.stringify(list)).length === 2, "a stored list round-trips");
+  ok(parseLibrary("not json").length === 0 && parseLibrary(null).length === 0 && parseLibrary('{"a":1}').length === 0, "damaged storage reads as empty");
+  ok(parseLibrary(JSON.stringify([{ id: 1 }, mk("yt:3", "Three")])).length === 1, "malformed entries are skipped");
+  let big: SavedSong[] = [];
+  for (let i = 0; i < LIBRARY_MAX + 5; i++) big = upsertSong(big, mk(`yt:${i}`, `S${i}`));
+  ok(big.length === LIBRARY_MAX, "the list is capped");
+}
+
+console.log("honest scoring (what the grade was judged on)");
+{
+  const base = { total: 100, maxScore: 200, accuracy: 0.8, coverage: 1, grade: "B" as const, partial: false, maxCombo: 3, perfectLines: 1, lines: 4 };
+  ok(gradeBasis({ ...base, meanCents: null }, false).tag === "Timing only", "lyrics without melody are labelled timing only");
+  ok(gradeBasis({ ...base, meanCents: 22 }, false).tag === null, "pitch + timing needs no warning label");
+  ok(gradeBasis({ ...base, meanCents: 22 }, true).tag === "Not reliable", "a mic that hears the music marks the grade not reliable");
+  ok(gradeBasis({ ...base, meanCents: null }, true).tag === "Not reliable", "not reliable wins over timing only");
 }
 
 console.log(failures ? `\n${failures} FAILED` : "\nALL PASSED");

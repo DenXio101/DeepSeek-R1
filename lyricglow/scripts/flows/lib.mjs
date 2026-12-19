@@ -64,7 +64,8 @@ export async function ensureServer() {
 export async function launch(pw, { mic } = {}) {
   const args = ["--autoplay-policy=no-user-gesture-required"];
   if (mic) args.push("--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream", `--use-file-for-fake-audio-capture=${mic}`);
-  return pw.chromium.launch({ args });
+  // FLOWS_CHROME=/path/to/chrome runs the flows on an installed browser when Playwright's own download is unavailable
+  return pw.chromium.launch({ args, executablePath: process.env.FLOWS_CHROME || undefined });
 }
 
 export async function withBrowser(opts, fn) {
@@ -129,6 +130,8 @@ export const YT_VIDEOS = {
 };
 
 /** A stand-in for the IFrame API: a player whose clock runs on a timer. */
+export const SUGGEST = { ok: true, suggestions: [{ title: "Second Song", artist: "Test Artist" }, { title: "Third Song", artist: "Other Artist" }] };
+
 export const FAKE_YT = `
 window.YT = {
   PlayerState: { UNSTARTED: -1, ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 },
@@ -167,6 +170,7 @@ export async function installMocks(page) {
   });
   await page.route(/youtube\.com\/iframe_api/, (route) => route.fulfill({ contentType: "text/javascript", body: FAKE_YT }));
   await page.route(/i\.ytimg\.com/, (route) => route.fulfill({ status: 404, body: "" }));
+  await page.route(/\/api\/suggest/, (route) => route.fulfill({ json: SUGGEST }));
   await page.route(/\/api\/recognize/, (route) => route.fulfill({ status: 503, json: { ok: false, error: "Listen mode is not configured." } }));
 }
 
